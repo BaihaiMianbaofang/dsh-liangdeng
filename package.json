@@ -1,12 +1,13 @@
 {
   "name": "dsh-liangdeng",
-  "version": "0.1.3",
-  "description": "A call popup in the middle of the screen and a draggable row of session avatars for DeepSeek Harness.",
+  "version": "0.3.0",
+  "edition": "public",
+  "description": "A call popup in the middle of the screen and a draggable dock of session chips for DeepSeek Harness.",
   "type": "module",
   "license": "MIT",
   "author": "BaihaiMianbaofang",
   "engines": {
-    "dsh": ">=0.2.1-rc.1 <0.2.2-0 || >=0.2.2-rc.1 <0.3.0-0"
+    "dsh": ">=0.2.3 <0.3.0-0"
   },
   "keywords": [
     "dsh",

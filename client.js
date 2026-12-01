@@ -12,12 +12,77 @@ window.__ModuleLoader__.load({
     const GAP = 6;
     const PAD = 8;
     const BOX_COLS = 4;
-    const BOX_ROWS_MIN = 2;
-    const LAYOUT_KEY = 'dsh.call-panel.layout.v2';
+    const RAIL_WIDTH = 56;
+    const RAIL_HEIGHT = 23;
+    const RAIL_GAP = 4;
+    const LAYOUT_KEY = 'dsh.call-panel.layout.v3';
+    const LIT_KEY = 'dsh.call-panel.litAt.v1';
     const LAMP = '#d9a441';       // 亮灯：暖灯黄
     const LAMP_OFF = '#8c826b';   // 熄灭：灰暖色
 
-    const PARTNERS = [];
+    /** 每个会话最近一次“亮起来”的时间；C 方案按它排。 */
+    const litAt = (() => {
+      try {
+        const raw = window.localStorage.getItem(LIT_KEY);
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+      } catch {
+        return {};
+      }
+    })();
+    function saveLitAt() {
+      try {
+        window.localStorage.setItem(LIT_KEY, JSON.stringify(litAt));
+      } catch {
+        // 存不了只影响这次刷新后的顺序，不影响灯。
+      }
+    }
+
+    /** 一个会话要不要作为灯显示：归档默认关，用户勾选优先。 */
+    function isLampShown(person, settings) {
+      if (person.archived && settings.showArchived !== true) return false;
+      const override = settings.visibility?.[person.id];
+      if (typeof override === 'boolean') return override;
+      return person.archived !== true;
+    }
+
+    function archivedSessionSet(ctx) {
+      try {
+        const store = ctx.get('workspaces');
+        const snapshot = store?.list?.getSnapshot?.();
+        const ids = Array.isArray(snapshot?.archivedSessionIds) ? snapshot.archivedSessionIds : [];
+        return new Set(ids);
+      } catch {
+        return new Set();
+      }
+    }
+
+    /**
+     * 宿主 /available 给的配置。缺省就是“公开安全”：
+     * 没有本机名字、没有本机入口、没有自定义音频。
+     */
+    const remote = {
+      ready: false,
+      partners: [],
+      liuyanben: false,
+      openableLabel: '',
+      sound: '',
+      customAudio: false,
+      listeners: new Set(),
+    };
+    function setRemote(patch) {
+      Object.assign(remote, patch, { ready: true });
+      for (const listener of remote.listeners) listener();
+    }
+    function useRemote() {
+      const [, force] = React.useState(0);
+      React.useEffect(() => {
+        const listener = () => force((count) => count + 1);
+        remote.listeners.add(listener);
+        return () => remote.listeners.delete(listener);
+      }, []);
+      return remote;
+    }
     const overlayStyle = {
       position: 'fixed',
       inset: 0,
@@ -114,6 +179,19 @@ window.__ModuleLoader__.load({
       return dockStore.visible;
     }
 
+    const SNAP_MARGIN = 8;
+    const SNAP_THRESHOLD = 28;
+    function snapPoint(x, y, width, height) {
+      const maxX = Math.max(0, window.innerWidth - width);
+      const maxY = Math.max(0, window.innerHeight - height);
+      let nx = Math.min(maxX, Math.max(0, x));
+      let ny = Math.min(maxY, Math.max(0, y));
+      if (nx <= SNAP_THRESHOLD) nx = SNAP_MARGIN;
+      else if (maxX - nx <= SNAP_THRESHOLD) nx = maxX - SNAP_MARGIN;
+      if (ny <= SNAP_THRESHOLD) ny = SNAP_MARGIN;
+      else if (maxY - ny <= SNAP_THRESHOLD) ny = maxY - SNAP_MARGIN;
+      return { x: nx, y: ny };
+    }
     function loadLayout() {
       try {
         const raw = window.localStorage.getItem(LAYOUT_KEY);
@@ -162,7 +240,16 @@ window.__ModuleLoader__.load({
 
         // ---------- 亮灯设置（颜色 / 文字 / 提示音） ----------
         const LIGHT_KEY = 'dsh.light.settings.v1';
-        const LIGHT_DEFAULT = { sound: true, volume: 60, audioPath: '', colors: {}, labels: {} };
+        const LIGHT_DEFAULT = {
+          sound: true,
+          volume: 60,
+          audioPath: '',
+          colors: {},
+          labels: {},
+          visibility: {},
+          showArchived: false,
+          litFirst: false,
+        };
         const lightStore = {
           value: (() => {
             try {
@@ -200,7 +287,6 @@ window.__ModuleLoader__.load({
         }
 
         let cueAudio = null;
-        let defaultAudioPath = '';
         function playChime(volume) {
           try {
             const Ctor = window.AudioContext || window.webkitAudioContext;
@@ -237,7 +323,9 @@ window.__ModuleLoader__.load({
           const settings = lightStore.value;
           if (!settings.sound) return;
           const volume = Math.max(0, Math.min(100, Number(settings.volume) || 0)) / 100;
-          const path = String(settings.audioPath || '').trim() || defaultAudioPath;
+          const path = remote.customAudio
+            ? String(settings.audioPath || '').trim() || remote.sound
+            : '';
           if (path) {
             try {
               const url = `/call-panel/audio?path=${encodeURIComponent(path)}`;
@@ -262,6 +350,7 @@ window.__ModuleLoader__.load({
 
         function LightSettingsModal() {
           const { settings, open } = useLightStore();
+          const conf = useRemote();
           const [path, setPath] = React.useState(settings.audioPath || '');
           React.useEffect(() => {
             if (open) setPath(settings.audioPath || '');
@@ -318,7 +407,23 @@ window.__ModuleLoader__.load({
             color: 'inherit',
           };
 
-          const persons = (readPartners().length ? readPartners() : PARTNERS.map((p) => ({ ...p })));
+          const live = readPartners();
+          const persons = live.length
+            ? live
+            : conf.partners.map((person) => ({
+                id: person.name,
+                name: person.name,
+                color: person.color,
+                archived: false,
+              }));
+          const visiblePersons = persons.filter(
+            (person) => settings.showArchived === true || person.archived !== true,
+          );
+          const setLampVisibility = (id, checked) => {
+            setLightSettings({
+              visibility: { ...(lightStore.value.visibility || {}), [id]: checked },
+            });
+          };
 
           return h(
             'div',
@@ -361,47 +466,132 @@ window.__ModuleLoader__.load({
                 }),
                 h('span', { style: { fontSize: 12 } }, `${Number(settings.volume) || 0}`),
               ),
-              h('div', { style: labelStyle }, '音频文件（相对工作区；留空 = 默认三音）'),
-              h('div', { style: rowStyle },
-                h('input', {
-                  type: 'text',
-                  value: path,
-                  placeholder: '声音/提示音.mp3',
-                  onChange: (event) => setPath(event.target.value),
-                  onBlur: () => setLightSettings({ audioPath: path.trim() }),
-                  style: inputStyle,
-                }),
-                h('button', {
-                  type: 'button',
-                  onClick: () => setLightSettings({ audioPath: path.trim() }),
-                  style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
-                }, '应用'),
-                h('button', {
-                  type: 'button',
-                  onClick: () => playCue(),
-                  style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
-                }, '试听'),
-              ),
+              ...(conf.customAudio
+                ? [
+                    h('div', { key: 'audio-label', style: labelStyle }, '音频文件（相对工作区；留空 = 默认三音）'),
+                    h(
+                      'div',
+                      { key: 'audio-row', style: rowStyle },
+                      h('input', {
+                        type: 'text',
+                        value: path,
+                        placeholder: '相对工作区的音频路径',
+                        onChange: (event) => setPath(event.target.value),
+                        onBlur: () => setLightSettings({ audioPath: path.trim() }),
+                        style: inputStyle,
+                      }),
+                      h('button', {
+                        type: 'button',
+                        onClick: () => setLightSettings({ audioPath: path.trim() }),
+                        style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
+                      }, '应用'),
+                      h('button', {
+                        type: 'button',
+                        onClick: () => playCue(),
+                        style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
+                      }, '试听'),
+                    ),
+                  ]
+                : []),
               h('div', { style: { ...labelStyle, marginTop: 8, fontWeight: 600 } }, '颜色 / 文字'),
-              ...persons.map((person) => {
+              h(
+                'label',
+                {
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    marginBottom: 8,
+                    fontSize: 12,
+                    color: 'var(--dsw-alias-label-secondary, #6b6b6b)',
+                    cursor: 'pointer',
+                  },
+                },
+                h('input', {
+                  type: 'checkbox',
+                  checked: settings.showArchived === true,
+                  onChange: (event) => setLightSettings({ showArchived: event.target.checked }),
+                }),
+                '显示已归档伙伴',
+              ),
+              h(
+                'label',
+                {
+                  title: '新亮起的排最前；关掉恢复手动顺序',
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    marginBottom: 8,
+                    fontSize: 12,
+                    color: 'var(--dsw-alias-label-secondary, #6b6b6b)',
+                    cursor: 'pointer',
+                  },
+                },
+                h('input', {
+                  type: 'checkbox',
+                  checked: settings.litFirst === true,
+                  onChange: (event) => setLightSettings({ litFirst: event.target.checked }),
+                }),
+                '亮灯伙伴靠前',
+                h('span', { style: { fontSize: 10.5, color: '#999' } }, '（最近亮起优先）'),
+              ),
+              ...visiblePersons.map((person) => {
                 const name = person.name;
-                const color = lightStore.value.colors[name] || person.color;
-                const label = lightStore.value.labels[name] || name.slice(0, 1);
+                const key = person.id || name;
+                const legacyName = person.partnerName || name;
+                const legacyColor = person.partnerName
+                  ? lightStore.value.colors[person.partnerName]
+                  : undefined;
+                const legacyLabel = person.partnerName
+                  ? lightStore.value.labels[person.partnerName]
+                  : undefined;
+                const color =
+                  lightStore.value.colors[key] ||
+                  legacyColor ||
+                  lightStore.value.colors[name] ||
+                  person.color;
+                const label =
+                  lightStore.value.labels[key] ||
+                  legacyLabel ||
+                  lightStore.value.labels[name] ||
+                  legacyName.slice(0, 1);
                 return h(
                   'div',
-                  { key: name, style: rowStyle },
-                  h('span', { style: { width: 46, fontSize: 12.5 } }, name),
+                  { key, style: rowStyle },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: isLampShown(person, settings),
+                    onChange: (event) => setLampVisibility(key, event.target.checked),
+                    title: '显示这盏灯',
+                    style: { margin: 0, flex: 'none', cursor: 'pointer', accentColor: '#4d6bfe' },
+                  }),
+                  h(
+                    'span',
+                    {
+                      title: name,
+                      style: {
+                        width: 118,
+                        fontSize: 12.5,
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                        flex: 'none',
+                      },
+                    },
+                    name,
+                  ),
                   h('input', {
                     type: 'color',
                     value: color,
-                    onChange: (event) => setLightSettings({ colors: { ...lightStore.value.colors, [name]: event.target.value } }),
+                    onChange: (event) => setLightSettings({ colors: { ...lightStore.value.colors, [key]: event.target.value } }),
                     style: { width: 34, height: 26, padding: 0, border: 'none', background: 'transparent', cursor: 'pointer' },
                   }),
                   h('input', {
                     type: 'text',
                     value: label,
                     maxLength: 2,
-                    onChange: (event) => setLightSettings({ labels: { ...lightStore.value.labels, [name]: event.target.value } }),
+                    onChange: (event) => setLightSettings({ labels: { ...lightStore.value.labels, [key]: event.target.value } }),
                     style: { ...inputStyle, width: 40, flex: 'none', textAlign: 'center' },
                   }),
                   h('button', {
@@ -410,8 +600,14 @@ window.__ModuleLoader__.load({
                     onClick: () => {
                       const colors = { ...lightStore.value.colors };
                       const labels = { ...lightStore.value.labels };
+                      delete colors[key];
                       delete colors[name];
+                      delete labels[key];
                       delete labels[name];
+                      if (legacyName !== name) {
+                        delete colors[legacyName];
+                        delete labels[legacyName];
+                      }
                       setLightSettings({ colors, labels });
                     },
                     style: { font: 'inherit', fontSize: 11, padding: '3px 7px', borderRadius: 6, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
@@ -419,13 +615,16 @@ window.__ModuleLoader__.load({
                 );
               }),
               h('div', { style: { ...labelStyle, marginTop: 10, lineHeight: 1.5 } },
-                '音频只认工作区里的 .mp3 / .wav / .ogg / .m4a；放好文件、把路径填进来即可。设置存在这台电脑的浏览器里。'),
+                conf.customAudio
+                  ? '音频只认工作区里的 .mp3 / .wav / .ogg / .m4a；放好文件、把路径填进来即可。设置存在这台电脑的浏览器里。'
+                  : '这个版本只用内置三音；音量和开关仍然可调。设置存在这台电脑的浏览器里。'),
             ),
           );
         }
 
         function CallOverlay() {
           const [item, setItem] = React.useState(null);
+          const [error, setError] = React.useState('');
           const lastId = React.useRef(null);
 
           React.useEffect(() => {
@@ -439,6 +638,7 @@ window.__ModuleLoader__.load({
                 const first = list[0];
                 if (alive && first && first.id !== lastId.current) {
                   lastId.current = first.id;
+                  setError('');
                   setItem(first);
                   playCue();
                 }
@@ -469,21 +669,44 @@ window.__ModuleLoader__.load({
           const close = () => {
             const current = item;
             setItem(null);
+            setError('');
             if (current) void ack(current.id);
           };
 
           const jump = () => {
             const current = item;
-            setItem(null);
-            if (!current) return;
+            if (!current || !current.session) return;
+            const id = current.session;
+
+            if (id.startsWith('cs_')) {
+              setError(
+                '这个呼叫带的是跨会话别名（cs_...），不是真实会话 id。让发起的伙伴改用 session-... 再弹一次。',
+              );
+              return;
+            }
+
+            const archived =
+              ctx.get('workspaces')?.list?.getSnapshot?.().archivedSessionIds?.includes(id) ===
+              true;
+            if (archived) {
+              setError('这个会话已经归档；先在侧栏“全部对话（显示已归档）”里取消归档，再跳。');
+              return;
+            }
+
             try {
               const workspace = ctx.get('uiWorkspace');
-              if (workspace && typeof workspace.openSession === 'function' && current.session) {
-                void workspace.openSession(current.session);
+              if (!workspace || typeof workspace.openSession !== 'function') {
+                setError('这个界面没有会话导航，跳不过去。');
+                return;
               }
-            } catch {
-              // No workspace service on this surface.
+              workspace.openSession(id);
+            } catch (failure) {
+              setError(`跳转失败：${failure?.message || failure}`);
+              return;
             }
+
+            setItem(null);
+            setError('');
             void ack(current.id);
           };
 
@@ -510,6 +733,21 @@ window.__ModuleLoader__.load({
               h('div', { style: fromStyle }, String(item.from || '伙伴')),
               h('p', { style: titleStyle }, String(item.title || '有事找你')),
               item.body ? h('div', { style: bodyStyle }, String(item.body)) : null,
+              error
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: 10,
+                        fontSize: 12,
+                        lineHeight: 1.5,
+                        color: '#cf2f2f',
+                        whiteSpace: 'pre-wrap',
+                      },
+                    },
+                    error,
+                  )
+                : null,
               h(
                 'div',
                 { style: actionsStyle },
@@ -523,6 +761,21 @@ window.__ModuleLoader__.load({
         }
 
         // ---------- 伙伴头像：独立可拖 + 一个透明盒子 ----------
+        const AUTO_COLORS = [
+          '#5b8def', '#4aa3a2', '#b07de0', '#d98b4a',
+          '#7f8a99', '#c96f8e', '#5aa469', '#c9a227',
+          '#7d6bd6', '#3f8f7a', '#b5543a', '#4f7f8a',
+        ];
+        /** 同一个会话 id 永远同一个颜色，和它排第几无关。 */
+        function autoColor(id) {
+          let hash = 0;
+          for (let index = 0; index < id.length; index += 1) {
+            hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
+          }
+          return AUTO_COLORS[hash % AUTO_COLORS.length];
+        }
+
+        /** 列出当前工作区的全部顶层会话，一个不落。 */
         function readPartners() {
           try {
             const sessions = ctx.get('sessions');
@@ -532,61 +785,61 @@ window.__ModuleLoader__.load({
                 : null;
             const statuses = ctx.get('uiSession')?.sessionStatus?.getSnapshot?.() ?? null;
             if (!list || !Array.isArray(list.ids)) return [];
+            const archived = archivedSessionSet(ctx);
             const found = [];
+            const seen = new Set();
+            let litChanged = false;
             for (const id of list.ids) {
               const session = list.byId ? list.byId[id] : null;
               if (!session || session.blank === true) continue;
               if (session.origin === 'subagent' || session.parentId != null) continue;
               const title = String(session.displayTitle || session.title || '').trim();
-              const who = PARTNERS.find((person) => title.includes(person.name));
-              if (!who) continue;
+              const who = remote.partners.find((person) => title.includes(person.name));
               const status =
                 statuses && typeof statuses.get === 'function' ? statuses.get(id) : null;
+              const unread =
+                status?.completionUnread === true || status?.pendingInteraction != null;
+              const activityAt = Number(session.updatedAt) || 0;
+              seen.add(id);
+              if (unread) {
+                const previous = Number.isFinite(litAt[id]) ? litAt[id] : 0;
+                const next = Math.max(previous, activityAt);
+                const value = next > 0 ? next : Date.now();
+                if (!Number.isFinite(litAt[id]) || value !== litAt[id]) {
+                  litAt[id] = value;
+                  litChanged = true;
+                }
+              } else if (litAt[id] !== undefined) {
+                delete litAt[id];
+                litChanged = true;
+              }
               found.push({
-                ...who,
                 id,
-                title,
+                key: id,
+                name: title || '未命名',
+                partnerName: who ? who.name : '',
+                title: title || '未命名',
+                color: who ? who.color : autoColor(id),
+                archived: archived.has(id),
                 running: status?.running === true,
-                unread: status?.completionUnread === true || status?.pendingInteraction != null,
+                unread,
+                litAt: litAt[id] || 0,
               });
             }
-            if (found.length === 0) {
-              // 别人装的版本：不认识这几个名字，就把当前工作区的顶层会话都列出来，
-              // 用标题首字 + 自动配色。这样换一台机器也不会是空的一大块。
-              const AUTO = [
-                '#5b8def', '#4aa3a2', '#b07de0', '#d98b4a',
-                '#7f8a99', '#c96f8e', '#5aa469', '#c9a227',
-                '#7d6bd6', '#3f8f7a', '#b5543a', '#4f7f8a',
-              ];
-              let index = 0;
-              for (const id of list.ids) {
-                const session = list.byId ? list.byId[id] : null;
-                if (!session || session.blank === true) continue;
-                if (session.origin === 'subagent' || session.parentId != null) continue;
-                const title = String(session.displayTitle || session.title || '').trim();
-                if (!title) continue;
-                const status =
-                  statuses && typeof statuses.get === 'function' ? statuses.get(id) : null;
-                found.push({
-                  name: title,
-                  color: AUTO[index % AUTO.length],
-                  id,
-                  title,
-                  running: status?.running === true,
-                  unread:
-                    status?.completionUnread === true || status?.pendingInteraction != null,
-                });
-                index += 1;
-                if (index >= 12) break;
+            for (const id of Object.keys(litAt)) {
+              if (!seen.has(id)) {
+                delete litAt[id];
+                litChanged = true;
               }
             }
+            if (litChanged) saveLitAt();
             return found;
           } catch {
             return [];
           }
         }
 
-        function PartnerChip({ person, pos, onDrop, onOpen }) {
+        function PartnerChip({ person, pos, onDrop, onOpen, moving }) {
           const [dragging, setDragging] = React.useState(null);
           const drag = React.useRef(null);
           const latest = React.useRef(null);
@@ -626,7 +879,7 @@ window.__ModuleLoader__.load({
               onOpen(person.id);
               return;
             }
-            if (landed) onDrop(person.name, landed);
+            if (landed) onDrop(person.id, landed);
           };
 
           const shown = dragging ?? pos;
@@ -663,9 +916,11 @@ window.__ModuleLoader__.load({
                 cursor: dragging ? 'grabbing' : 'pointer',
                 userSelect: 'none',
                 touchAction: 'none',
+                WebkitAppRegion: 'no-drag',
+                pointerEvents: 'auto',
                 boxShadow: hover || dragging ? '0 6px 18px rgba(0,0,0,0.3)' : 'none',
                 transform: hover && !dragging ? 'scale(1.08)' : 'scale(1)',
-                transition: dragging
+                transition: dragging || moving
                   ? 'none'
                   : 'transform 120ms ease, box-shadow 120ms ease, background 120ms ease, left 120ms ease, top 120ms ease',
               },
@@ -676,30 +931,42 @@ window.__ModuleLoader__.load({
 
         function PartnerDock() {
           const { settings: light } = useLightStore();
-          const [rows, setRows] = React.useState([]);
+          const [rows, setRows] = React.useState(() => readPartners());
           const [layout, setLayout] = React.useState(loadLayout);
           const [notice, setNotice] = React.useState('');
-          const [canOpen, setCanOpen] = React.useState(false);
+          const [boxDragging, setBoxDragging] = React.useState(false);
+          const conf = useRemote();
           const boxDrag = React.useRef(null);
 
           React.useEffect(() => {
             let alive = true;
-            const check = async () => {
+            const load = async () => {
               try {
                 const response = await fetch('/call-panel/available', { cache: 'no-store' });
-                if (!response.ok) return;
-                const data = await response.json();
-                if (alive) {
-                  setCanOpen(data && data.liuyanben === true);
-                  defaultAudioPath = (data && data.sound) || '';
+                if (!response.ok) {
+                  if (alive) setRemote({});
+                  return;
                 }
+                const data = await response.json();
+                if (!alive) return;
+                setRemote({
+                  partners: Array.isArray(data.partners) ? data.partners : [],
+                  liuyanben: data.liuyanben === true,
+                  openableLabel:
+                    typeof data.openableLabel === 'string' ? data.openableLabel : '',
+                  sound: typeof data.sound === 'string' ? data.sound : '',
+                  customAudio: data.customAudio === true,
+                });
               } catch {
-                // Host without the route (old build): keep the shortcut hidden.
+                // 旧宿主没有这条路由：标记 ready，按安全默认显示；别一直空着。
+                if (alive) setRemote({});
               }
             };
-            check();
+            load();
+            const retry = window.setTimeout(load, 3000);
             return () => {
               alive = false;
+              window.clearTimeout(retry);
             };
           }, []);
           const visible = useDockVisible();
@@ -743,27 +1010,75 @@ window.__ModuleLoader__.load({
             };
           }, []);
 
+          // 配置到了以后立刻按名字/颜色重排一次，不等下一个 2 秒。
+          React.useEffect(() => {
+            if (conf.ready) setRows(readPartners());
+          }, [conf.ready]);
+
           const boxWidth = PAD * 2 + BOX_COLS * (CHIP + GAP) - GAP;
-          const rowsInBox = Math.max(
-            BOX_ROWS_MIN,
-            Math.ceil(layout.order.length / BOX_COLS),
-          );
+
+          // 箱里只放“当前会话、且没被拖出去”的方块；顺序按保存的 order，
+          // 新会话自动补到末尾。箱子的宽高只跟这里面的数量有关。
+          // 只有勾选的会话才是灯；归档的默认不显示，除非在设置里打开并勾选。
+          const lamps = rows.filter((person) => isLampShown(person, light));
+          const liveIds = new Set(lamps.map((row) => row.id));
+          const basePlaced = [];
+          const placedSet = new Set();
+          for (const id of layout.order) {
+            if (!liveIds.has(id) || layout.free[id] || placedSet.has(id)) continue;
+            placedSet.add(id);
+            basePlaced.push(id);
+          }
+          for (const row of lamps) {
+            if (placedSet.has(row.id) || layout.free[row.id]) continue;
+            placedSet.add(row.id);
+            basePlaced.push(row.id);
+          }
+
+          // C：亮灯按“最近亮起”排最前；同时间/不亮时保持手动顺序。
+          const byId = new Map(lamps.map((person) => [person.id, person]));
+          const baseIndex = new Map(basePlaced.map((id, index) => [id, index]));
+          const placed = light.litFirst
+            ? basePlaced.slice().sort((a, b) => {
+                const ua = byId.get(a)?.unread === true ? 1 : 0;
+                const ub = byId.get(b)?.unread === true ? 1 : 0;
+                if (ua !== ub) return ub - ua;
+                if (ua) {
+                  const ta = byId.get(a)?.litAt || 0;
+                  const tb = byId.get(b)?.litAt || 0;
+                  if (ta !== tb) return tb - ta;
+                }
+                return (baseIndex.get(a) ?? 0) - (baseIndex.get(b) ?? 0);
+              })
+            : basePlaced;
+
+          const rowsInBox = Math.max(1, Math.ceil(placed.length / BOX_COLS));
           const boxHeight = PAD * 2 + rowsInBox * (CHIP + GAP) - GAP;
+
+          // 两枚按钮摞起来 = 一排灯的高度（50px）；灯箱更高时也贴着顶。
+          const railTop = layout.box.y;
 
           const slotOf = (index) => ({
             x: layout.box.x + PAD + (index % BOX_COLS) * (CHIP + GAP),
             y: layout.box.y + PAD + Math.floor(index / BOX_COLS) * (CHIP + GAP),
           });
 
-          const posOf = (name, index) => {
-            const orderIndex = layout.order.indexOf(name);
+          const clampFree = (point) => ({
+            x: Math.min(Math.max(0, window.innerWidth - CHIP), Math.max(0, Number(point.x) || 0)),
+            y: Math.min(Math.max(0, window.innerHeight - CHIP), Math.max(0, Number(point.y) || 0)),
+          });
+
+          const posOf = (id) => {
+            const orderIndex = placed.indexOf(id);
             if (orderIndex >= 0) return slotOf(orderIndex);
-            const saved = layout.free[name];
-            if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) return saved;
-            return { x: 14, y: 230 + index * (CHIP + GAP) };
+            const saved = layout.free[id];
+            if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+              return clampFree(saved);
+            }
+            return clampFree({ x: 14, y: 230 });
           };
 
-          const drop = (name, point) => {
+          const drop = (id, point) => {
             const inside =
               point.x + CHIP / 2 >= layout.box.x &&
               point.x + CHIP / 2 <= layout.box.x + boxWidth &&
@@ -771,11 +1086,24 @@ window.__ModuleLoader__.load({
               point.y + CHIP / 2 <= layout.box.y + boxHeight;
 
             setLayout((current) => {
-              const others = current.order.filter((entry) => entry !== name);
               if (!inside) {
-                const free = { ...current.free, [name]: point };
-                return { ...current, order: others, free };
+                const free = { ...current.free, [id]: clampFree(point) };
+                const order = light.litFirst
+                  ? current.order.filter((entry) => entry !== id)
+                  : placed.filter((entry) => entry !== id);
+                return { ...current, order, free };
               }
+              if (light.litFirst) {
+                // C：灯箱里的顺序由“最近亮起”算，不拿拖拽改写手动顺序；
+                // 从箱外拖回来时，只把它补进手动顺序。
+                const free = { ...current.free };
+                delete free[id];
+                const order = current.order.includes(id)
+                  ? current.order
+                  : [...current.order, id];
+                return { ...current, order, free };
+              }
+              const others = placed.filter((entry) => entry !== id);
               const centerX = point.x + CHIP / 2;
               const centerY = point.y + CHIP / 2;
               const col = Math.max(
@@ -787,9 +1115,9 @@ window.__ModuleLoader__.load({
                 Math.floor((centerY - current.box.y - PAD) / (CHIP + GAP)),
               );
               const index = Math.min(others.length, row * BOX_COLS + col);
-              const order = [...others.slice(0, index), name, ...others.slice(index)];
+              const order = [...others.slice(0, index), id, ...others.slice(index)];
               const free = { ...current.free };
-              delete free[name];
+              delete free[id];
               return { ...current, order, free };
             });
           };
@@ -797,6 +1125,7 @@ window.__ModuleLoader__.load({
           const onBoxPointerDown = (event) => {
             if (event.button !== 0) return;
             event.stopPropagation();
+            setBoxDragging(true);
             boxDrag.current = {
               dx: event.clientX - layout.box.x,
               dy: event.clientY - layout.box.y,
@@ -812,14 +1141,25 @@ window.__ModuleLoader__.load({
             setLayout((state) => ({
               ...state,
               box: {
-                x: Math.max(0, event.clientX - current.dx),
-                y: Math.max(0, event.clientY - current.dy),
+                x: Math.min(
+                  Math.max(0, window.innerWidth - boxWidth),
+                  Math.max(0, event.clientX - current.dx),
+                ),
+                y: Math.min(
+                  Math.max(0, window.innerHeight - boxHeight),
+                  Math.max(0, event.clientY - current.dy),
+                ),
               },
             }));
           };
 
           const onBoxPointerUp = () => {
             boxDrag.current = null;
+            setBoxDragging(false);
+            setLayout((state) => ({
+              ...state,
+              box: snapPoint(state.box.x, state.box.y, boxWidth, boxHeight),
+            }));
           };
 
           const open = (sessionId) => {
@@ -834,6 +1174,11 @@ window.__ModuleLoader__.load({
             }
           };
 
+          /** 把所有被拖出去的灯收回灯箱（勾选状态不变）。 */
+          const homeAll = () => setLayout((state) => ({ ...state, free: {} }));
+
+          // 配置没到之前先不画方块：避免“先闪 9 个、再缩成 7 个”。Hooks 都必须在上面。
+          if (!conf.ready) return null;
           if (!visible) return null;
 
           return h(
@@ -858,54 +1203,103 @@ window.__ModuleLoader__.load({
                 cursor: 'grab',
                 touchAction: 'none',
                 userSelect: 'none',
+                WebkitAppRegion: 'no-drag',
+                pointerEvents: 'auto',
                 zIndex: 2147481900,
-                transition: 'width 160ms ease',
+                transition: 'width 160ms ease, height 160ms ease',
               },
             }),
             h(
               'button',
               {
-                key: 'liuyanben',
+                key: 'home',
                 type: 'button',
-                title: canOpen ? notice || '打开留言本' : '这个工作区没有留言本',
-                onClick: canOpen ? openLiuyanben : undefined,
+                title: '把所有灯收回灯箱',
+                onClick: homeAll,
                 style: {
                   position: 'fixed',
-                  display: canOpen ? 'block' : 'none',
                   left: layout.box.x + boxWidth + 6,
-                  top: layout.box.y + 10,
-                  width: 22,
-                  padding: '6px 3px',
-                  borderRadius: '0 8px 8px 0',
+                  top: railTop,
+                  width: RAIL_WIDTH,
+                  height: RAIL_HEIGHT,
+                  boxSizing: 'border-box',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '0 6px',
+                  borderRadius: 8,
                   border: '1px dashed rgba(128,128,128,0.4)',
-                  borderLeft: 'none',
                   background: 'transparent',
                   color: 'var(--dsw-alias-label-secondary, #6b6b6b)',
                   fontSize: 11,
-                  lineHeight: 1.15,
-                  writingMode: 'vertical-rl',
-                  textOrientation: 'upright',
-                  letterSpacing: '1px',
-                  cursor: canOpen ? 'pointer' : 'default',
-                  opacity: canOpen ? 1 : 0.35,
+                  lineHeight: 1,
+                  cursor: 'pointer',
                   whiteSpace: 'nowrap',
                   font: 'inherit',
+                  WebkitAppRegion: 'no-drag',
+                  pointerEvents: 'auto',
                   zIndex: 2147481900,
                 },
               },
-              notice || '留言本',
+              '回家',
             ),
-            rows.map((person, index) =>
+            h(
+              'button',
+              {
+                key: 'liuyanben',
+                type: 'button',
+                title: conf.liuyanben
+                  ? notice || `打开${conf.openableLabel || '文件'}`
+                  : '这个工作区没有可打开的入口',
+                onClick: conf.liuyanben ? openLiuyanben : undefined,
+                style: {
+                  position: 'fixed',
+                  display: conf.liuyanben ? 'flex' : 'none',
+                  left: layout.box.x + boxWidth + 6,
+                  top: railTop + RAIL_HEIGHT + RAIL_GAP,
+                  width: RAIL_WIDTH,
+                  height: RAIL_HEIGHT,
+                  boxSizing: 'border-box',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: '0 4px',
+                  overflow: 'hidden',
+                  borderRadius: 8,
+                  border: '1px dashed rgba(128,128,128,0.4)',
+                  background: 'transparent',
+                  color: 'var(--dsw-alias-label-secondary, #6b6b6b)',
+                  fontSize: 10.5,
+                  lineHeight: 1,
+                  cursor: conf.liuyanben ? 'pointer' : 'default',
+                  whiteSpace: 'nowrap',
+                  font: 'inherit',
+                  WebkitAppRegion: 'no-drag',
+                  pointerEvents: 'auto',
+                  zIndex: 2147481900,
+                },
+              },
+              notice || conf.openableLabel,
+            ),
+            lamps.map((person) =>
               h(PartnerChip, {
-                key: person.name,
+                key: person.id,
                 person: {
                   ...person,
-                  color: light.colors[person.name] || person.color,
-                  label: light.labels[person.name] || person.name.slice(0, 1),
+                  color:
+                    light.colors[person.id] ||
+                    (person.partnerName ? light.colors[person.partnerName] : undefined) ||
+                    light.colors[person.name] ||
+                    person.color,
+                  label:
+                    light.labels[person.id] ||
+                    (person.partnerName ? light.labels[person.partnerName] : undefined) ||
+                    light.labels[person.name] ||
+                    (person.partnerName || person.name).slice(0, 1),
                 },
-                pos: posOf(person.name, index),
+                pos: posOf(person.id),
                 onDrop: drop,
                 onOpen: open,
+                moving: boxDragging,
               }),
             ),
           );

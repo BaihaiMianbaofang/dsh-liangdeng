@@ -1,7 +1,9 @@
 // dsh-call-panel · 宿主半边
-// 只做三件事：给 agent 一个 call_user 工具；给界面一个「有没有人要叫主人」的接口；
-// 给界面一个「打开留言本」的接口（白名单，只认这一个文件）。
-// 不读写任何文件，不碰配置。
+// 一件事：给 agent 一个 call_user 工具；给界面一条 /available 配置与能力；
+// /pending、/ack、/audio、/open 都只读或只做白名单动作。不写任何文件，不改配置。
+//
+// 配置来自 cordis.patch.yml 的 config；缺省是“公开安全”：
+// 没有本机入口、没有声音目录、没有工作区兜底。
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,38 +11,48 @@ import path from 'node:path';
 
 const ROUTE_PREFIX = '/call-panel';
 const MAX_PENDING = 20;
-/** 只允许打开这几个；键是界面传的 key，值是相对工作区的路径。 */
-const OPENABLE = { liuyanben: path.join('留言本', '留言本.md') };
 
-/**
- * 找工作区根目录。不能只信 process.cwd()——Electron 的 cwd 常常是安装目录，
- * 不是工作区。所以：环境变量、cwd 及上级、再兜一个已知路径，谁先命中用谁。
- */
-function findWorkspaceRoot() {
-  const looksRight = (dir) => {
-    try {
-      return fs.existsSync(path.join(dir, '留言本', '留言本.md'));
-    } catch {
-      return false;
-    }
+const DEFAULTS = Object.freeze({
+  partners: [],
+  openable: {},
+  openableLabel: '',
+  soundCandidates: [],
+  workspaceFallback: '',
+  workspaceMarker: '',
+  allowCustomAudio: false,
+});
+
+/** 只认显式打开的开关；类型不对就当没配（公开安全）。 */
+function normalizeConfig(raw) {
+  const source = { ...DEFAULTS, ...(raw && typeof raw === 'object' ? raw : {}) };
+  const partners = Array.isArray(source.partners)
+    ? source.partners
+        .filter((item) => item && typeof item.name === 'string' && item.name.trim())
+        .map((item) => ({
+          name: item.name.trim(),
+          color: typeof item.color === 'string' && item.color.trim() ? item.color.trim() : '#7f8a99',
+        }))
+    : [];
+  const openable =
+    source.openable && typeof source.openable === 'object' && !Array.isArray(source.openable)
+      ? source.openable
+      : {};
+  const soundCandidates = Array.isArray(source.soundCandidates)
+    ? source.soundCandidates.filter((item) => typeof item === 'string' && item.trim())
+    : [];
+  return {
+    partners,
+    openable,
+    openableLabel:
+      typeof source.openableLabel === 'string' ? source.openableLabel.trim() : '',
+    soundCandidates,
+    workspaceFallback:
+      typeof source.workspaceFallback === 'string' ? source.workspaceFallback.trim() : '',
+    workspaceMarker:
+      typeof source.workspaceMarker === 'string' ? source.workspaceMarker.trim() : '',
+    allowCustomAudio: source.allowCustomAudio === true,
   };
-  const seeds = [process.env.DSH_WORKSPACE, process.cwd()].filter(Boolean);
-  for (const seed of seeds) {
-    let dir = path.resolve(seed);
-    for (let depth = 0; depth < 6; depth += 1) {
-      if (looksRight(dir)) return dir;
-      const parent = path.dirname(dir);
-      if (parent === dir) break;
-      dir = parent;
-    }
-  }
-  const fallback = 'D:\\Documents\\deepseek-harness\\default-workspace';
-  return looksRight(fallback) ? fallback : null;
 }
-
-let seq = 0;
-/** 还没被确认的呼叫。进程内内存，重启就清空——这是叫人的，不是存档。 */
-const pending = [];
 
 function sendJson(response, code, value) {
   const body = JSON.stringify(value);
@@ -75,7 +87,64 @@ function readBody(request) {
   });
 }
 
-export function apply(ctx) {
+/** DSH 的 Connection 服务；老版本没有就返回 null，路由照旧。 */
+function connectionOf(ctx) {
+  try {
+    if (typeof ctx.get === 'function') {
+      const service = ctx.get('connection');
+      if (service) return service;
+    }
+    return Reflect.get(ctx, 'connection') ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 工作区只认配置里的 marker；没有 marker 就不猜。 */
+function looksRight(dir, marker) {  if (!marker) return false;
+  try {
+    return fs.existsSync(path.join(dir, marker));
+  } catch {
+    return false;
+  }
+}
+
+function findWorkspaceRoot(config) {
+  if (!config.workspaceMarker) return null;
+  const seeds = [process.env.DSH_WORKSPACE, process.cwd(), config.workspaceFallback].filter(Boolean);
+  for (const seed of seeds) {
+    let dir = path.resolve(seed);
+    for (let depth = 0; depth < 6; depth += 1) {
+      if (looksRight(dir, config.workspaceMarker)) return dir;
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return null;
+}
+
+/** 必须真的在 root 底下；同前缀的兄弟目录不算。 */
+function insideRoot(root, absolute) {
+  const relative = path.relative(root, absolute);
+  return Boolean(relative) && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+const AUDIO_TYPES = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+};
+
+let seq = 0;
+/** 还没被确认的呼叫。进程内内存，重启就清空——这是叫人的，不是存档。 */
+const pending = [];
+
+export function apply(ctx, config) {
+  const settings = normalizeConfig(config);
+
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() =>
       webCtx.webServer.register({
@@ -83,14 +152,31 @@ export function apply(ctx) {
         path: ROUTE_PREFIX,
         handler: async (request, response) => {
           const method = request.method ?? 'GET';
-          let routePath;
+
+          // 先过 DSH 的 Host/Origin/浏览器认证；不能只靠端口在 loopback。
+          const connection = connectionOf(ctx);
+          if (connection && typeof connection.requestRejection === 'function') {
+            let rejection;
+            try {
+              rejection = connection.requestRejection(request);
+            } catch {
+              rejection = 403;
+            }
+            if (rejection !== undefined && rejection !== null) {
+              response.statusCode = rejection;
+              response.end();
+              return;
+            }
+          }
+
+          let url;
           try {
-            routePath = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-              .pathname;
+            url = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`);
           } catch {
             sendJson(response, 400, { error: 'bad url' });
             return;
           }
+          const routePath = url.pathname;
 
           if (routePath === `${ROUTE_PREFIX}/pending` && method === 'GET') {
             sendJson(response, 200, { items: pending.filter((item) => !item.ack) });
@@ -116,40 +202,66 @@ export function apply(ctx) {
             return;
           }
 
+          // 能力与配置：两版都有。没打开的能力就返回空，不 404。
+          if (routePath === `${ROUTE_PREFIX}/available` && method === 'GET') {
+            const needsRoot =
+              Boolean(settings.openable.liuyanben) ||
+              settings.soundCandidates.length > 0 ||
+              settings.allowCustomAudio;
+            const root = needsRoot ? findWorkspaceRoot(settings) : null;
+
+            let liuyanben = false;
+            if (root && typeof settings.openable.liuyanben === 'string') {
+              const absolute = path.resolve(root, settings.openable.liuyanben);
+              liuyanben = insideRoot(root, absolute) && fs.existsSync(absolute);
+            }
+
+            let sound = '';
+            if (root) {
+              for (const candidate of settings.soundCandidates) {
+                const absolute = path.resolve(root, candidate);
+                if (insideRoot(root, absolute) && fs.existsSync(absolute)) {
+                  sound = candidate.replace(/\\/g, '/');
+                  break;
+                }
+              }
+            }
+
+            sendJson(response, 200, {
+              liuyanben,
+              sound,
+              partners: settings.partners,
+              customAudio: settings.allowCustomAudio,
+              openableLabel: settings.openableLabel,
+            });
+            return;
+          }
+
           if (routePath === `${ROUTE_PREFIX}/audio` && method === 'GET') {
-            const root = findWorkspaceRoot();
-            if (!root) {
-              sendJson(response, 500, { error: 'workspace not found' });
+            if (!settings.allowCustomAudio) {
+              sendJson(response, 404, { error: 'custom audio disabled' });
               return;
             }
-            let relative = '';
-            try {
-              relative = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-                .searchParams.get('path') ?? '';
-            } catch {
-              relative = '';
+            const root = findWorkspaceRoot(settings);
+            if (!root) {
+              sendJson(response, 404, { error: 'workspace not found' });
+              return;
             }
-            const types = {
-              '.mp3': 'audio/mpeg',
-              '.wav': 'audio/wav',
-              '.ogg': 'audio/ogg',
-              '.m4a': 'audio/mp4',
-              '.aac': 'audio/aac',
-            };
+            const relative = url.searchParams.get('path') ?? '';
             const extension = path.extname(relative).toLowerCase();
+            if (!relative || path.isAbsolute(relative) || !AUDIO_TYPES[extension]) {
+              sendJson(response, 404, { error: 'no such audio' });
+              return;
+            }
             const absolute = path.resolve(root, relative);
-            if (
-              !types[extension] ||
-              !absolute.startsWith(path.resolve(root)) ||
-              !fs.existsSync(absolute)
-            ) {
+            if (!insideRoot(root, absolute) || !fs.existsSync(absolute)) {
               sendJson(response, 404, { error: 'no such audio' });
               return;
             }
             try {
               const data = fs.readFileSync(absolute);
               response.statusCode = 200;
-              response.setHeader('content-type', types[extension]);
+              response.setHeader('content-type', AUDIO_TYPES[extension]);
               response.setHeader('content-length', String(data.length));
               response.setHeader('cache-control', 'no-store');
               response.end(data);
@@ -160,31 +272,33 @@ export function apply(ctx) {
           }
 
           if (routePath === `${ROUTE_PREFIX}/open` && method === 'GET') {
-            let key = '';
-            try {
-              key = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-                .searchParams.get('key') ?? '';
-            } catch {
-              key = '';
+            if (!sameOrigin(request)) {
+              sendJson(response, 403, { error: 'cross-origin request refused' });
+              return;
             }
-            const relative = OPENABLE[key];
+            const key = url.searchParams.get('key') ?? '';
+            const relative = typeof settings.openable[key] === 'string' ? settings.openable[key] : '';
             if (!relative) {
               sendJson(response, 404, { error: 'not openable' });
               return;
             }
-            const root = findWorkspaceRoot();
+            const root = findWorkspaceRoot(settings);
             if (!root) {
-              sendJson(response, 500, { error: 'workspace not found', cwd: process.cwd() });
+              sendJson(response, 404, { error: 'workspace not found' });
               return;
             }
             const absolute = path.resolve(root, relative);
-            if (!absolute.startsWith(path.resolve(root)) || !fs.existsSync(absolute)) {
-              sendJson(response, 404, { error: 'missing', root, absolute });
+            if (!insideRoot(root, absolute) || !fs.existsSync(absolute)) {
+              sendJson(response, 404, { error: 'missing' });
+              return;
+            }
+            if (process.platform !== 'win32') {
+              sendJson(response, 501, { error: 'open is windows-only' });
               return;
             }
             try {
               spawn('explorer.exe', [absolute], { detached: true, stdio: 'ignore' }).unref();
-              sendJson(response, 200, { ok: true, path: absolute });
+              sendJson(response, 200, { ok: true });
             } catch (error) {
               sendJson(response, 500, { error: String((error && error.message) || error) });
             }
@@ -208,12 +322,13 @@ export function apply(ctx) {
           additionalProperties: false,
           required: ['from', 'title'],
           properties: {
-            from: { type: 'string', description: '谁在叫：伙伴名，例如 打样、知微' },
+            from: { type: 'string', description: '谁在叫：伙伴名或角色名' },
             title: { type: 'string', description: '一句话摘要，显示成大标题' },
             body: { type: 'string', description: '可选：第二行细节' },
             session: {
               type: 'string',
-              description: '可选：点【跳转】时打开的会话 id；不填则只显示【确认】',
+              description:
+                '可选：真实 session-... id。不填或填 cs_ 别名时，默认用调用者自己的真实会话（所以弹窗会有【跳转】）；要跳别人请填真实 id',
             },
           },
         },
@@ -228,11 +343,15 @@ export function apply(ctx) {
             { type: 'text', text: `已经在主人屏幕上弹了一个窗口（${value.id}）。` },
           ],
         },
-        async execute(args) {
+        async execute(args, exec) {
           const from = String(args.from ?? '').trim() || '伙伴';
           const title = String(args.title ?? '').trim() || '有事找你';
           const body = String(args.body ?? '').trim();
-          const session = String(args.session ?? '').trim();
+          const requested = String(args.session ?? '').trim();
+          const callerId =
+            exec && exec.agent && typeof exec.agent.id === 'string' ? exec.agent.id : '';
+          // 只认真实 session-...；不填或填了别名时，默认跳回调用者自己的会话。
+          const session = requested.startsWith('session-') ? requested : callerId;
           if (pending.length >= MAX_PENDING) {
             pending.splice(0, pending.length - MAX_PENDING + 1);
           }
