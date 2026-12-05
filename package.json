@@ -1,6 +1,6 @@
 {
   "name": "dsh-liangdeng",
-  "version": "0.3.0",
+  "version": "0.4.2",
   "edition": "public",
   "description": "A call popup in the middle of the screen and a draggable dock of session chips for DeepSeek Harness.",
   "type": "module",
@@ -25,14 +25,16 @@
   "main": "index.js",
   "exports": {
     ".": "./index.js",
-    "./client": "./client.js"
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "locale/*.json"
   ],
   "dsh": {
     "bundle": {

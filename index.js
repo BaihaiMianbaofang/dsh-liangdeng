@@ -8,6 +8,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 const ROUTE_PREFIX = '/call-panel';
 const MAX_PENDING = 20;
@@ -20,6 +21,7 @@ const DEFAULTS = Object.freeze({
   workspaceFallback: '',
   workspaceMarker: '',
   allowCustomAudio: false,
+  restLeaseMs: 100000,
 });
 
 /** 只认显式打开的开关；类型不对就当没配（公开安全）。 */
@@ -40,6 +42,11 @@ function normalizeConfig(raw) {
   const soundCandidates = Array.isArray(source.soundCandidates)
     ? source.soundCandidates.filter((item) => typeof item === 'string' && item.trim())
     : [];
+  const candidates = source.restLeaseMs;
+  const restLeaseMs =
+    Number.isFinite(candidates) && candidates > 0
+      ? Math.min(600000, Math.max(1000, Math.round(candidates)))
+      : 100000;
   return {
     partners,
     openable,
@@ -51,6 +58,7 @@ function normalizeConfig(raw) {
     workspaceMarker:
       typeof source.workspaceMarker === 'string' ? source.workspaceMarker.trim() : '',
     allowCustomAudio: source.allowCustomAudio === true,
+    restLeaseMs,
   };
 }
 
@@ -100,6 +108,45 @@ function connectionOf(ctx) {
   }
 }
 
+/** dsh-context 装没装：true / false / null（暂时没法确认）。 */
+async function hasDshContext(ctx) {
+  try {
+    const loader =
+      (typeof ctx.get === 'function' ? ctx.get('loader') : null) ??
+      Reflect.get(ctx, 'loader');
+    if (loader && typeof loader.entries === 'function') {
+      const entries = [...loader.entries()];
+      const found = entries.some((entry) => {
+        const name = entry?.options?.name ?? entry?.moduleName;
+        return (
+          name === 'dsh-context' &&
+          entry?.options?.disabled !== true &&
+          entry?.fiber?.state === 2
+        );
+      });
+      if (found) return true;
+    }
+  } catch {
+    // loader 不可用，改用 Plugin Manager
+  }
+
+  try {
+    const manager = typeof ctx.get === 'function' ? ctx.get('pluginManager') : null;
+    if (!manager || typeof manager.listPlugins !== 'function') return null;
+    const rows = await manager.listPlugins();
+    if (!Array.isArray(rows)) return null;
+    const matches = rows.filter((row) => row?.moduleName === 'dsh-context');
+    if (matches.length === 0) return false;
+    return matches.some(
+      (row) => row.enabled === true && row.fiberPhase === 'active',
+    )
+      ? true
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 /** 工作区只认配置里的 marker；没有 marker 就不猜。 */
 function looksRight(dir, marker) {  if (!marker) return false;
   try {
@@ -144,6 +191,7 @@ const pending = [];
 
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
+  const activeRestEvents = new Map();
 
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() =>
@@ -202,6 +250,78 @@ export function apply(ctx, config) {
             return;
           }
 
+          if (routePath === `${ROUTE_PREFIX}/rest-alert` && method === 'POST') {
+            if (!sameOrigin(request)) {
+              sendJson(response, 403, { error: 'cross-origin request refused' });
+              return;
+            }
+            let payload;
+            try {
+              payload = JSON.parse(await readBody(request));
+            } catch {
+              sendJson(response, 400, { error: 'expected JSON' });
+              return;
+            }
+            const sessionId = typeof payload?.sessionId === 'string'
+              ? payload.sessionId.trim()
+              : '';
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              sendJson(response, 400, { error: 'bad session id' });
+              return;
+            }
+            const alertId = typeof payload?.alertId === 'string'
+              ? payload.alertId.trim().slice(0, 120)
+              : '';
+            const existing = activeRestEvents.get(sessionId);
+            if (existing && Date.now() - existing.at < settings.restLeaseMs) {
+              sendJson(response, 200, {
+                ok: true,
+                eventId: existing.eventId,
+                duplicate: true,
+              });
+              return;
+            }
+            if (existing) activeRestEvents.delete(sessionId);
+            const eventId = `rest-${randomUUID()}`;
+            activeRestEvents.set(sessionId, { eventId, at: Date.now() });
+            try {
+              const bus = ctx.root && typeof ctx.root.emit === 'function' ? ctx.root : ctx;
+              bus.emit('call-panel/rest-alert', {
+                sessionId,
+                eventId,
+                ...(alertId ? { alertId } : {}),
+              });
+            } catch {
+              // 没有监听器或监听器抛错都不影响休息弹窗
+            }
+            sendJson(response, 200, { ok: true, eventId });
+            return;
+          }
+
+          if (routePath === `${ROUTE_PREFIX}/rest-alert/done` && method === 'POST') {
+            if (!sameOrigin(request)) {
+              sendJson(response, 403, { error: 'cross-origin request refused' });
+              return;
+            }
+            let payload;
+            try {
+              payload = JSON.parse(await readBody(request));
+            } catch {
+              sendJson(response, 400, { error: 'expected JSON' });
+              return;
+            }
+            const sessionId = typeof payload?.sessionId === 'string'
+              ? payload.sessionId.trim()
+              : '';
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              sendJson(response, 400, { error: 'bad session id' });
+              return;
+            }
+            activeRestEvents.delete(sessionId);
+            sendJson(response, 200, { ok: true });
+            return;
+          }
+
           // 能力与配置：两版都有。没打开的能力就返回空，不 404。
           if (routePath === `${ROUTE_PREFIX}/available` && method === 'GET') {
             const needsRoot =
@@ -233,6 +353,7 @@ export function apply(ctx, config) {
               partners: settings.partners,
               customAudio: settings.allowCustomAudio,
               openableLabel: settings.openableLabel,
+              restAvailable: await hasDshContext(ctx),
             });
             return;
           }

@@ -68,6 +68,7 @@ window.__ModuleLoader__.load({
       openableLabel: '',
       sound: '',
       customAudio: false,
+      restAvailable: null,
       listeners: new Set(),
     };
     function setRemote(patch) {
@@ -244,11 +245,15 @@ window.__ModuleLoader__.load({
           sound: true,
           volume: 60,
           audioPath: '',
+          restSound: true,
+          restAudioPath: '',
           colors: {},
           labels: {},
           visibility: {},
           showArchived: false,
           litFirst: false,
+          restOn: true,
+          restAt: 60,
         };
         const lightStore = {
           value: (() => {
@@ -287,6 +292,7 @@ window.__ModuleLoader__.load({
         }
 
         let cueAudio = null;
+        let restCueAudio = null;
         function playChime(volume) {
           try {
             const Ctor = window.AudioContext || window.webkitAudioContext;
@@ -348,12 +354,77 @@ window.__ModuleLoader__.load({
           playChime(volume);
         }
 
+        /** 茶歇音：比呼叫三音低、慢、轻，像“叮—咚”而不是催促。 */
+        function playRestChime(volume) {
+          try {
+            const Ctor = window.AudioContext || window.webkitAudioContext;
+            if (!Ctor) return;
+            if (!chimeCtx) chimeCtx = new Ctor();
+            if (chimeCtx.state === 'suspended') void chimeCtx.resume().catch(() => {});
+            const level = Math.max(0.0001, Math.min(1, volume)) * 0.055;
+            const start = chimeCtx.currentTime;
+            const notes = [
+              [783.99, 0],
+              [659.25, 0.22],
+            ];
+            for (const [freq, offset] of notes) {
+              const osc = chimeCtx.createOscillator();
+              const gain = chimeCtx.createGain();
+              osc.type = 'sine';
+              osc.frequency.value = freq;
+              gain.gain.setValueAtTime(0.0001, start + offset);
+              gain.gain.linearRampToValueAtTime(level, start + offset + 0.035);
+              gain.gain.exponentialRampToValueAtTime(0.0001, start + offset + 0.75);
+              osc.connect(gain);
+              gain.connect(chimeCtx.destination);
+              osc.start(start + offset);
+              osc.stop(start + offset + 0.8);
+            }
+          } catch {
+            // 没声音也不影响弹窗
+          }
+        }
+
+        /** 茶歇自定义音频；没设置/播不了退回茶歇默认音，不复用呼叫音。 */
+        function playRestCue() {
+          const settings = lightStore.value;
+          if (settings.restSound === false) return;
+          const volume = Math.max(0, Math.min(100, Number(settings.volume) || 0)) / 100;
+          const path = remote.customAudio
+            ? String(settings.restAudioPath || '').trim()
+            : '';
+          if (path) {
+            try {
+              const url = `/call-panel/audio?path=${encodeURIComponent(path)}`;
+              if (!restCueAudio) restCueAudio = new Audio();
+              if (restCueAudio.getAttribute('data-src') !== url) {
+                restCueAudio.setAttribute('data-src', url);
+                restCueAudio.src = url;
+              }
+              restCueAudio.volume = volume;
+              restCueAudio.currentTime = 0;
+              const playing = restCueAudio.play();
+              if (playing && typeof playing.catch === 'function') {
+                playing.catch(() => playRestChime(volume));
+              }
+              return;
+            } catch {
+              // 落到茶歇默认音
+            }
+          }
+          playRestChime(volume);
+        }
+
         function LightSettingsModal() {
           const { settings, open } = useLightStore();
           const conf = useRemote();
           const [path, setPath] = React.useState(settings.audioPath || '');
+          const [restPath, setRestPath] = React.useState(settings.restAudioPath || '');
           React.useEffect(() => {
-            if (open) setPath(settings.audioPath || '');
+            if (open) {
+              setPath(settings.audioPath || '');
+              setRestPath(settings.restAudioPath || '');
+            }
           }, [open]);
 
           React.useEffect(() => {
@@ -424,6 +495,8 @@ window.__ModuleLoader__.load({
               visibility: { ...(lightStore.value.visibility || {}), [id]: checked },
             });
           };
+          const restAt = Math.max(50, Math.min(80, Number(settings.restAt) || 60));
+          const restReset = Math.max(0, restAt - 5);
 
           return h(
             'div',
@@ -455,6 +528,15 @@ window.__ModuleLoader__.load({
                   }),
                   '开启提示音',
                 ),
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: conf.restAvailable === true ? 'pointer' : 'default' } },
+                  h('input', {
+                    type: 'checkbox',
+                    disabled: conf.restAvailable !== true,
+                    checked: conf.restAvailable === true && settings.restSound !== false,
+                    onChange: (event) => setLightSettings({ restSound: event.target.checked }),
+                  }),
+                  '茶歇提示音',
+                ),
                 h('span', { style: { ...labelStyle, margin: 0 } }, '音量'),
                 h('input', {
                   type: 'range',
@@ -466,12 +548,47 @@ window.__ModuleLoader__.load({
                 }),
                 h('span', { style: { fontSize: 12 } }, `${Number(settings.volume) || 0}`),
               ),
+              h('div', { style: { ...labelStyle, fontWeight: 600, marginTop: 10 } }, '休息提醒'),
+              h('div', { style: rowStyle },
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, cursor: conf.restAvailable ? 'pointer' : 'default' } },
+                  h('input', {
+                    type: 'checkbox',
+                    disabled: conf.restAvailable !== true,
+                    checked: conf.restAvailable === true && settings.restOn !== false,
+                    onChange: (event) => setLightSettings({ restOn: event.target.checked }),
+                  }),
+                  '开启',
+                ),
+                h('span', { style: { ...labelStyle, margin: 0 } }, '到'),
+                h('input', {
+                  type: 'number',
+                  min: 50,
+                  max: 80,
+                  step: 1,
+                  disabled: conf.restAvailable !== true,
+                  value: restAt,
+                  onChange: (event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value)) {
+                      setLightSettings({ restAt: Math.max(50, Math.min(80, Math.round(value))) });
+                    }
+                  },
+                  style: { ...inputStyle, flex: 'none', width: 64, textAlign: 'center' },
+                }),
+                h('span', { style: { fontSize: 12 } }, '%'),
+              ),
+              h('div', { style: { ...labelStyle, marginTop: -2, lineHeight: 1.5 } },
+                conf.restAvailable === false
+                  ? '本功能需要 dsh context 插件'
+                  : conf.restAvailable === true
+                    ? `默认 ${restAt}%（约 ±5%）；到点弹一次，降到 ${restReset}% 以下才会再弹。`
+                    : '暂时无法确认 dsh context 是否已装；刷新试试。'),
               ...(conf.customAudio
                 ? [
-                    h('div', { key: 'audio-label', style: labelStyle }, '音频文件（相对工作区；留空 = 默认三音）'),
+                    h('div', { key: 'audio-label-call', style: labelStyle }, '呼叫提示音（留空 = 默认三音）'),
                     h(
                       'div',
-                      { key: 'audio-row', style: rowStyle },
+                      { key: 'audio-row-call', style: rowStyle },
                       h('input', {
                         type: 'text',
                         value: path,
@@ -489,6 +606,32 @@ window.__ModuleLoader__.load({
                         type: 'button',
                         onClick: () => playCue(),
                         style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: 'pointer', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
+                      }, '试听'),
+                    ),
+                    h('div', { key: 'audio-label-rest', style: labelStyle }, '茶歇提示音（留空 = 默认叮—咚）'),
+                    h(
+                      'div',
+                      { key: 'audio-row-rest', style: rowStyle },
+                      h('input', {
+                        type: 'text',
+                        value: restPath,
+                        placeholder: '相对工作区的音频路径',
+                        disabled: conf.restAvailable !== true,
+                        onChange: (event) => setRestPath(event.target.value),
+                        onBlur: () => setLightSettings({ restAudioPath: restPath.trim() }),
+                        style: inputStyle,
+                      }),
+                      h('button', {
+                        type: 'button',
+                        disabled: conf.restAvailable !== true,
+                        onClick: () => setLightSettings({ restAudioPath: restPath.trim() }),
+                        style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: conf.restAvailable === true ? 'pointer' : 'default', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
+                      }, '应用'),
+                      h('button', {
+                        type: 'button',
+                        disabled: conf.restAvailable !== true,
+                        onClick: () => playRestCue(),
+                        style: { font: 'inherit', fontSize: 12, padding: '5px 10px', borderRadius: 7, cursor: conf.restAvailable === true ? 'pointer' : 'default', border: '1px solid var(--dsw-alias-separator, rgba(0,0,0,0.18))', background: 'transparent', color: 'inherit' },
                       }, '试听'),
                     ),
                   ]
@@ -623,9 +766,14 @@ window.__ModuleLoader__.load({
         }
 
         function CallOverlay() {
+          const { settings } = useLightStore();
+          const conf = useRemote();
           const [item, setItem] = React.useState(null);
+          const [restItem, setRestItem] = React.useState(null);
           const [error, setError] = React.useState('');
           const lastId = React.useRef(null);
+          const restReminded = React.useRef(new Set());
+          const restNotified = React.useRef(new Set());
 
           React.useEffect(() => {
             let alive = true;
@@ -654,6 +802,65 @@ window.__ModuleLoader__.load({
             };
           }, []);
 
+          React.useEffect(() => {
+            if (settings.restOn === false) {
+              setRestItem(null);
+              return undefined;
+            }
+            if (restItem) return undefined;
+            let alive = true;
+            const check = () => {
+              if (!alive) return;
+              const next = pickRestAlert(lightStore.value, restReminded.current);
+              if (next) {
+                const alertId = `rest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                setRestItem({ ...next, alertId });
+                playRestCue();
+              }
+            };
+            check();
+            const timer = window.setInterval(check, POLL_MS);
+            return () => {
+              alive = false;
+              window.clearInterval(timer);
+            };
+          }, [restItem, settings.restOn, settings.restAt, conf.ready, conf.restAvailable]);
+
+          // 只有休息弹窗真的成为当前可见层时才通知；被 call_user 盖住时先不发。
+          React.useEffect(() => {
+            if (!restItem || item) return;
+            const alertId = restItem.alertId;
+            if (!alertId || restNotified.current.has(alertId)) return;
+            restNotified.current.add(alertId);
+            void fetch('/call-panel/rest-alert', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId: restItem.session, alertId }),
+            }).catch(() => {
+              // 旧宿主 404 / 未登录 401 都不影响休息弹窗
+            });
+          }, [restItem, item]);
+
+          const doneRest = (sessionId) => {
+            if (!sessionId) return;
+            void fetch('/call-panel/rest-alert/done', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ sessionId }),
+              keepalive: true,
+            }).catch(() => {
+              // Host 不在或旧版：忽略
+            });
+          };
+
+          React.useEffect(() => {
+            if (!restItem) return undefined;
+            const sessionId = restItem.session;
+            const onHide = () => doneRest(sessionId);
+            window.addEventListener('pagehide', onHide);
+            return () => window.removeEventListener('pagehide', onHide);
+          }, [restItem]);
+
           const ack = async (id) => {
             try {
               await fetch(ACK_URL, {
@@ -667,14 +874,22 @@ window.__ModuleLoader__.load({
           };
 
           const close = () => {
-            const current = item;
-            setItem(null);
-            setError('');
-            if (current) void ack(current.id);
+            if (item) {
+              const current = item;
+              setItem(null);
+              setError('');
+              void ack(current.id);
+              return;
+            }
+            if (restItem) {
+              doneRest(restItem.session);
+              setRestItem(null);
+              setError('');
+            }
           };
 
           const jump = () => {
-            const current = item;
+            const current = item || restItem;
             if (!current || !current.session) return;
             const id = current.session;
 
@@ -705,13 +920,18 @@ window.__ModuleLoader__.load({
               return;
             }
 
-            setItem(null);
+            if (item) {
+              setItem(null);
+              void ack(item.id);
+            } else {
+              doneRest(restItem.session);
+              setRestItem(null);
+            }
             setError('');
-            void ack(current.id);
           };
 
           React.useEffect(() => {
-            if (!item) return undefined;
+            if (!item && !restItem) return undefined;
             const onKey = (event) => {
               if (event.key === 'Escape') {
                 event.preventDefault();
@@ -722,17 +942,18 @@ window.__ModuleLoader__.load({
             return () => window.removeEventListener('keydown', onKey);
           });
 
-          if (!item) return null;
+          const active = item || restItem;
+          if (!active) return null;
 
           return h(
             'div',
             { style: overlayStyle, role: 'presentation' },
             h(
               'div',
-              { style: cardStyle, role: 'dialog', 'aria-modal': 'true', 'aria-label': item.title },
-              h('div', { style: fromStyle }, String(item.from || '伙伴')),
-              h('p', { style: titleStyle }, String(item.title || '有事找你')),
-              item.body ? h('div', { style: bodyStyle }, String(item.body)) : null,
+              { style: cardStyle, role: 'dialog', 'aria-modal': 'true', 'aria-label': active.title },
+              h('div', { style: fromStyle }, String(active.from || '伙伴')),
+              h('p', { style: titleStyle }, String(active.title || '有事找你')),
+              active.body ? h('div', { style: bodyStyle }, String(active.body)) : null,
               error
                 ? h(
                     'div',
@@ -752,7 +973,7 @@ window.__ModuleLoader__.load({
                 'div',
                 { style: actionsStyle },
                 h('button', { type: 'button', style: quietButton, onClick: close }, '确认'),
-                item.session
+                active.session
                   ? h('button', { type: 'button', style: loudButton, onClick: jump }, '跳转')
                   : null,
               ),
@@ -837,6 +1058,123 @@ window.__ModuleLoader__.load({
           } catch {
             return [];
           }
+        }
+
+        /**
+         * 与 dsh-context 客户端同一套输入：优先 projectedTokens，其次 pressureTokens，
+         * 再退回“上次请求 prompt + 时间线增量”，最后用时间线当前 total。
+         * 这是客户端投影，不是服务；没有这些投影就返回 null，静默跳过。
+         */
+        function restPercentOf(session, values) {
+          try {
+            const pressure = values?.contextPressure;
+            const timeline = values?.contextTimeline;
+            const current = timeline?.current;
+            const requests = Array.isArray(timeline?.requests) ? timeline.requests : [];
+            const last =
+              timeline?.last ??
+              (requests.length ? requests[requests.length - 1] : null);
+
+            const num = (value) =>
+              typeof value === 'number' && Number.isFinite(value) ? value : null;
+
+            let tokens = num(pressure?.projectedTokens);
+            if (tokens === null) tokens = num(pressure?.pressureTokens);
+            if (tokens === null && last && current) {
+              const prompt = num(last.prompt);
+              const total = num(current.total);
+              const lastTotal = num(last.total);
+              if (prompt !== null && total !== null && lastTotal !== null) {
+                tokens = prompt + (total - lastTotal);
+              }
+            }
+            if (tokens === null && timeline?.sums && typeof timeline.sums === 'object') {
+              let sum = 0;
+              let any = false;
+              for (const value of Object.values(timeline.sums)) {
+                const n = num(value);
+                if (n !== null) {
+                  sum += n;
+                  any = true;
+                }
+              }
+              const system = num(timeline.systemTokens);
+              const tools = num(timeline.toolsTokens);
+              if (any || system !== null || tools !== null) {
+                tokens = sum + (system ?? 0) + (tools ?? 0);
+              }
+            }
+            if (tokens === null) tokens = num(current?.total);
+
+            const window = num(pressure?.contextWindow) ?? num(timeline?.contextWindow);
+            if (tokens === null || tokens < 0) return null;
+            if (window === null || window <= 0) return null;
+            return Math.min(100, Math.round((tokens / window) * 1000) / 10);
+          } catch {
+            return null;
+          }
+        }
+
+        /** 找到第一个刚越过阈值的会话；每个会话只提醒一次，降到阈值-5 以下才重置。 */
+        function pickRestAlert(settings, reminded) {
+          if (remote.restAvailable !== true) return null;
+          if (settings.restOn === false) return null;
+          const configured = Number(settings.restAt);
+          const threshold =
+            Number.isFinite(configured) && configured > 0 && configured <= 100
+              ? configured
+              : 60;
+          const reset = Math.max(0, threshold - 5);
+
+          try {
+            const sessions = ctx.get('sessions');
+            const list =
+              sessions && sessions.list && sessions.list.getSnapshot
+                ? sessions.list.getSnapshot()
+                : null;
+            if (!list || !Array.isArray(list.ids)) return null;
+            const archived = archivedSessionSet(ctx);
+
+            for (const id of list.ids) {
+              const session = list.byId ? list.byId[id] : null;
+              if (!session || session.blank === true) {
+                reminded.delete(id);
+                continue;
+              }
+              if (session.origin === 'subagent' || session.parentId != null) continue;
+              if (archived.has(id)) {
+                reminded.delete(id);
+                continue;
+              }
+
+              const values = {
+                ...(session.projectionValues || {}),
+                ...(list.projectionsBySession?.[id]?.values || {}),
+              };
+              const pct = restPercentOf(session, values);
+              if (pct === null) continue;
+              if (pct < reset) {
+                reminded.delete(id);
+                continue;
+              }
+              if (pct < threshold || reminded.has(id)) continue;
+
+              reminded.add(id);
+              const name =
+                String(session.displayTitle || session.title || '').trim() || '这个会话';
+              return {
+                id: `rest-${id}-${Date.now()}`,
+                local: true,
+                from: '亮灯',
+                title: '茶歇时间~',
+                body: `${name}已经很累啦~要不要休息一下呢~？`,
+                session: id,
+              };
+            }
+          } catch {
+            // 投影没到 / 页面还没就绪：下一次 tick 再试。
+          }
+          return null;
         }
 
         function PartnerChip({ person, pos, onDrop, onOpen, moving }) {
@@ -944,7 +1282,7 @@ window.__ModuleLoader__.load({
               try {
                 const response = await fetch('/call-panel/available', { cache: 'no-store' });
                 if (!response.ok) {
-                  if (alive) setRemote({});
+                  if (alive) setRemote({ restAvailable: null });
                   return;
                 }
                 const data = await response.json();
@@ -956,10 +1294,16 @@ window.__ModuleLoader__.load({
                     typeof data.openableLabel === 'string' ? data.openableLabel : '',
                   sound: typeof data.sound === 'string' ? data.sound : '',
                   customAudio: data.customAudio === true,
+                  restAvailable:
+                    data.restAvailable === true
+                      ? true
+                      : data.restAvailable === false
+                        ? false
+                        : null,
                 });
               } catch {
                 // 旧宿主没有这条路由：标记 ready，按安全默认显示；别一直空着。
-                if (alive) setRemote({});
+                if (alive) setRemote({ restAvailable: null });
               }
             };
             load();

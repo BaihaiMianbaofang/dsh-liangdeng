@@ -5,7 +5,7 @@ Two small things for the DeepSeek Harness Web UI:
 1. **A call popup** — an agent calls the `call_user` tool, and a card appears in the centre of the screen with **确认** (dismiss) and **跳转** (switch to that session).
 2. **A lantern dock** — a draggable column of 34×34 session chips. Click one to switch to that session; a chip fills with its colour when the session has an unread completion or is waiting for you.
 
-**Version:** 0.3.0 · **Edition:** public
+**Version:** 0.4.2 · **Edition:** public · **Display name:** LiangDeng
 
 ## Capability matrix
 
@@ -82,6 +82,7 @@ call_user(
 - Chips are letters, not images. There is no avatar upload.
 - Chip positions and the dock layout live in the browser's `localStorage`; pending calls live in the host's memory and are cleared when DSH restarts.
 - This edition has no custom audio, no auto-detected sound file, and no workspace shortcut. Only the built-in three-note chime is available.
+- The optional rest reminder reads dsh-context's client-side context projections; without dsh-context installed the switch is disabled and says "本功能需要 dsh context 插件".
 - Archived sessions are hidden by default. Turn on **显示已归档伙伴** in Settings and tick them to show their chips.
 
 ## Requirements
@@ -101,7 +102,7 @@ MIT.
 1. **呼叫弹窗**：agent 调 `call_user`，屏幕中间弹出一张卡片，带【确认】【跳转】。
 2. **灯牌**：一排 34×34 的会话小方块，可以拖。点一下切到那个会话；那个会话有未读、或在等你操作时，方块会填上颜色。
 
-**版本：** 0.3.0 · **版本线：** public
+**版本：** 0.4.2 · **版本线：** public · **显示名：** 亮灯
 
 ## 能力矩阵
 
@@ -178,6 +179,7 @@ call_user(
 - 方块是文字，不是头像图片。
 - 方块位置和排列记在浏览器 `localStorage`；待确认的呼叫在宿主内存里，DSH 重启就清空。
 - 这个版本没有自定义音频、没有自动读取提示音文件、没有工作区快捷入口；只有内置三音。
+- 休息提醒读取 dsh-context 的客户端上下文投影；没装 dsh-context 时开关禁用，并提示「本功能需要 dsh context 插件」。
 - 归档会话默认不显示；要在设置里勾「显示已归档伙伴」，再单独勾选。
 
 ## 要求
