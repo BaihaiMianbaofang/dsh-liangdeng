@@ -254,6 +254,7 @@ window.__ModuleLoader__.load({
           litFirst: false,
           restOn: true,
           restAt: 60,
+          contextDropAt: 20,
         };
         const lightStore = {
           value: (() => {
@@ -415,7 +416,8 @@ window.__ModuleLoader__.load({
           playRestChime(volume);
         }
 
-        function LightSettingsModal() {
+        function LightSettingsModal(props) {
+          const sources = useSessionSources(props);
           const { settings, open } = useLightStore();
           const conf = useRemote();
           const [path, setPath] = React.useState(settings.audioPath || '');
@@ -478,7 +480,7 @@ window.__ModuleLoader__.load({
             color: 'inherit',
           };
 
-          const live = readPartners();
+          const live = readPartners(sources);
           const persons = live.length
             ? live
             : conf.partners.map((person) => ({
@@ -497,6 +499,7 @@ window.__ModuleLoader__.load({
           };
           const restAt = Math.max(50, Math.min(80, Number(settings.restAt) || 60));
           const restReset = Math.max(0, restAt - 5);
+          const contextDropAt = Math.max(5, Math.min(50, Number(settings.contextDropAt) || 20));
 
           return h(
             'div',
@@ -583,6 +586,29 @@ window.__ModuleLoader__.load({
                   : conf.restAvailable === true
                     ? `默认 ${restAt}%（约 ±5%）；到点弹一次，降到 ${restReset}% 以下才会再弹。`
                     : '暂时无法确认 dsh context 是否已装；刷新试试。'),
+              h('div', { style: { ...labelStyle, fontWeight: 600, marginTop: 10 } }, '上下文减少提示'),
+              h('div', { style: rowStyle },
+                h('span', { style: { ...labelStyle, margin: 0 } }, '比上次休息提醒低'),
+                h('input', {
+                  type: 'number',
+                  min: 5,
+                  max: 50,
+                  step: 1,
+                  disabled: conf.restAvailable !== true,
+                  value: contextDropAt,
+                  onChange: (event) => {
+                    const value = Number(event.target.value);
+                    if (Number.isFinite(value)) {
+                      setLightSettings({ contextDropAt: Math.max(5, Math.min(50, Math.round(value))) });
+                    }
+                  },
+                  style: { ...inputStyle, flex: 'none', width: 64, textAlign: 'center' },
+                }),
+                h('span', { style: { fontSize: 12 } }, '%'),
+              ),
+              h('div', { style: { ...labelStyle, marginTop: -2, lineHeight: 1.5 } },
+                '到点只给 agent 一条回读提示，不弹窗；按会话独立，没有休息基准不触发。',
+              ),
               ...(conf.customAudio
                 ? [
                     h('div', { key: 'audio-label-call', style: labelStyle }, '呼叫提示音（留空 = 默认三音）'),
@@ -773,6 +799,7 @@ window.__ModuleLoader__.load({
           const [error, setError] = React.useState('');
           const lastId = React.useRef(null);
           const restReminded = React.useRef(new Set());
+          const contextBaselines = React.useRef(new Map());
           const restNotified = React.useRef(new Set());
 
           React.useEffect(() => {
@@ -813,9 +840,36 @@ window.__ModuleLoader__.load({
               if (!alive) return;
               const next = pickRestAlert(lightStore.value, restReminded.current);
               if (next) {
+                if (Number.isFinite(next.pct)) {
+                  contextBaselines.current.set(next.session, next.pct);
+                }
                 const alertId = `rest-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
                 setRestItem({ ...next, alertId });
                 playRestCue();
+              }
+              const drop = pickContextDrop(lightStore.value, contextBaselines.current);
+              if (drop) {
+                const eventId = `context-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+                console.info('[亮灯] context-compressed', {
+                  sessionId: drop.sessionId,
+                  fromPct: drop.fromPct,
+                  toPct: drop.toPct,
+                  baseline: drop.fromPct,
+                  restAt: settings.restAt,
+                  eventId,
+                });
+                void fetch('/call-panel/context-compressed', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    sessionId: drop.sessionId,
+                    eventId,
+                    fromPct: drop.fromPct,
+                    toPct: drop.toPct,
+                  }),
+                }).catch(() => {
+                  // 事件丢了不阻断会话，也不重放
+                });
               }
             };
             check();
@@ -997,16 +1051,41 @@ window.__ModuleLoader__.load({
         }
 
         /** 列出当前工作区的全部顶层会话，一个不落。 */
-        function readPartners() {
+        function useSessionSources(props) {
+          const list =
+            props && typeof props.useSessions === 'function'
+              ? props.useSessions((state) => state)
+              : null;
+          const statuses =
+            props && typeof props.useSessionStatus === 'function'
+              ? props.useSessionStatus((state) => state)
+              : null;
+          const workspaces =
+            props && typeof props.useWorkspaces === 'function'
+              ? props.useWorkspaces((state) => state)
+              : null;
+          return { list, statuses, workspaces };
+        }
+
+        function readPartners(sources = {}) {
           try {
-            const sessions = ctx.get('sessions');
+            const sessions = sources.sessions ?? ctx.get('sessions');
             const list =
-              sessions && sessions.list && sessions.list.getSnapshot
+              sources.list ??
+              (sessions && sessions.list && sessions.list.getSnapshot
                 ? sessions.list.getSnapshot()
-                : null;
-            const statuses = ctx.get('uiSession')?.sessionStatus?.getSnapshot?.() ?? null;
+                : sessions && Array.isArray(sessions.ids)
+                  ? sessions
+                  : null);
+            const statuses =
+              sources.statuses ??
+              ctx.get('uiSession')?.sessionStatus?.getSnapshot?.() ??
+              null;
             if (!list || !Array.isArray(list.ids)) return [];
-            const archived = archivedSessionSet(ctx);
+            const archived =
+              sources.workspaces && Array.isArray(sources.workspaces.archivedSessionIds)
+                ? new Set(sources.workspaces.archivedSessionIds)
+                : archivedSessionSet(ctx);
             const found = [];
             const seen = new Set();
             let litChanged = false;
@@ -1061,8 +1140,8 @@ window.__ModuleLoader__.load({
         }
 
         /**
-         * 与 dsh-context 客户端同一套输入：优先 projectedTokens，其次 pressureTokens，
-         * 再退回“上次请求 prompt + 时间线增量”，最后用时间线当前 total。
+         * 与宿主 tokenMeter 的 contextPressure 同一套输入；dsh-context 只是可选时间线。
+         * 优先 projectedTokens，其次 pressureTokens，再退回“上次请求 prompt + 时间线增量”，最后用时间线当前 total。
          * 这是客户端投影，不是服务；没有这些投影就返回 null，静默跳过。
          */
         function restPercentOf(session, values) {
@@ -1169,7 +1248,56 @@ window.__ModuleLoader__.load({
                 title: '茶歇时间~',
                 body: `${name}已经很累啦~要不要休息一下呢~？`,
                 session: id,
+                pct,
               };
+            }
+          } catch {
+            // 投影没到 / 页面还没就绪：下一次 tick 再试。
+          }
+          return null;
+        }
+
+        /**
+         * 上次 60% 休息提醒后，百分比掉到基准-YY 以下；每个会话独立。
+         * 触发后把基准重置为当前百分比，事件丢了不重放。
+         */
+        function pickContextDrop(settings, baselines) {
+          const configured = Number(settings.contextDropAt);
+          const drop =
+            Number.isFinite(configured) && configured >= 5 && configured <= 50
+              ? Math.round(configured)
+              : 20;
+          try {
+            const sessions = ctx.get('sessions');
+            const list =
+              sessions && sessions.list && sessions.list.getSnapshot
+                ? sessions.list.getSnapshot()
+                : null;
+            if (!list || !Array.isArray(list.ids)) return null;
+            const archived = archivedSessionSet(ctx);
+
+            for (const id of list.ids) {
+              const session = list.byId ? list.byId[id] : null;
+              if (!session || session.blank === true || session.origin === 'subagent' || session.parentId != null) {
+                baselines.delete(id);
+                continue;
+              }
+              if (archived.has(id)) {
+                baselines.delete(id);
+                continue;
+              }
+              const base = baselines.get(id);
+              if (typeof base !== 'number' || !Number.isFinite(base)) continue;
+              const values = {
+                ...(session.projectionValues || {}),
+                ...(list.projectionsBySession?.[id]?.values || {}),
+              };
+              const pct = restPercentOf(session, values);
+              if (pct === null) continue;
+              if (pct <= base - drop) {
+                baselines.set(id, pct);
+                return { sessionId: id, fromPct: base, toPct: pct };
+              }
             }
           } catch {
             // 投影没到 / 页面还没就绪：下一次 tick 再试。
@@ -1267,9 +1395,12 @@ window.__ModuleLoader__.load({
           );
         }
 
-        function PartnerDock() {
+        function PartnerDock(props) {
+          const sources = useSessionSources(props);
+          const sourcesRef = React.useRef(sources);
+          sourcesRef.current = sources;
           const { settings: light } = useLightStore();
-          const [rows, setRows] = React.useState(() => readPartners());
+          const [rows, setRows] = React.useState(() => readPartners(sources));
           const [layout, setLayout] = React.useState(loadLayout);
           const [notice, setNotice] = React.useState('');
           const [boxDragging, setBoxDragging] = React.useState(false);
@@ -1344,7 +1475,7 @@ window.__ModuleLoader__.load({
           React.useEffect(() => {
             let alive = true;
             const tick = () => {
-              if (alive) setRows(readPartners());
+              if (alive) setRows(readPartners(sourcesRef.current));
             };
             tick();
             const timer = window.setInterval(tick, POLL_MS);
@@ -1356,7 +1487,7 @@ window.__ModuleLoader__.load({
 
           // 配置到了以后立刻按名字/颜色重排一次，不等下一个 2 秒。
           React.useEffect(() => {
-            if (conf.ready) setRows(readPartners());
+            if (conf.ready) setRows(readPartners(sourcesRef.current));
           }, [conf.ready]);
 
           const boxWidth = PAD * 2 + BOX_COLS * (CHIP + GAP) - GAP;

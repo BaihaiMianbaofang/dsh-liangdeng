@@ -5,7 +5,7 @@ Two small things for the DeepSeek Harness Web UI:
 1. **A call popup** — an agent calls the `call_user` tool, and a card appears in the centre of the screen with **确认** (dismiss) and **跳转** (switch to that session).
 2. **A lantern dock** — a draggable column of 34×34 session chips. Click one to switch to that session; a chip fills with its colour when the session has an unread completion or is waiting for you.
 
-**Version:** 0.4.2 · **Edition:** public · **Display name:** LiangDeng
+**Version:** 0.4.7 · **Edition:** public · **Display name:** LiangDeng
 
 ## Capability matrix
 
@@ -102,7 +102,7 @@ MIT.
 1. **呼叫弹窗**：agent 调 `call_user`，屏幕中间弹出一张卡片，带【确认】【跳转】。
 2. **灯牌**：一排 34×34 的会话小方块，可以拖。点一下切到那个会话；那个会话有未读、或在等你操作时，方块会填上颜色。
 
-**版本：** 0.4.2 · **版本线：** public · **显示名：** 亮灯
+**版本：** 0.4.7 · **版本线：** public · **显示名：** 亮灯
 
 ## 能力矩阵
 

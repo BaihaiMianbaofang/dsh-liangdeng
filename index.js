@@ -192,6 +192,7 @@ const pending = [];
 export function apply(ctx, config) {
   const settings = normalizeConfig(config);
   const activeRestEvents = new Map();
+  const contextCompressedEvents = new Map();
 
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() =>
@@ -319,6 +320,50 @@ export function apply(ctx, config) {
             }
             activeRestEvents.delete(sessionId);
             sendJson(response, 200, { ok: true });
+            return;
+          }
+
+          if (routePath === `${ROUTE_PREFIX}/context-compressed` && method === 'POST') {
+            if (!sameOrigin(request)) {
+              sendJson(response, 403, { error: 'cross-origin request refused' });
+              return;
+            }
+            let payload;
+            try {
+              payload = JSON.parse(await readBody(request));
+            } catch {
+              sendJson(response, 400, { error: 'expected JSON' });
+              return;
+            }
+            const sessionId = typeof payload?.sessionId === 'string'
+              ? payload.sessionId.trim()
+              : '';
+            if (!/^session-[A-Za-z0-9_-]+$/.test(sessionId)) {
+              sendJson(response, 400, { error: 'bad session id' });
+              return;
+            }
+            const eventId = typeof payload?.eventId === 'string'
+              ? payload.eventId.trim().slice(0, 120)
+              : `context-${randomUUID()}`;
+            const now = Date.now();
+            const last = contextCompressedEvents.get(sessionId);
+            if (last && now - last.at < 1500) {
+              sendJson(response, 200, { ok: true, eventId: last.eventId, duplicate: true });
+              return;
+            }
+            contextCompressedEvents.set(sessionId, { eventId, at: now });
+            try {
+              const bus = ctx.root && typeof ctx.root.emit === 'function' ? ctx.root : ctx;
+              bus.emit('liangdeng/context-compressed', {
+                sessionId,
+                eventId,
+                fromPct: Number(payload?.fromPct),
+                toPct: Number(payload?.toPct),
+              });
+            } catch {
+              // 没有监听器或监听器抛错都不阻断会话
+            }
+            sendJson(response, 200, { ok: true, eventId });
             return;
           }
 
