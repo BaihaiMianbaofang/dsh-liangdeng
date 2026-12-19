@@ -176,6 +176,7 @@ call_user(
 ## 限制
 
 - 页面得开着。DSH 关掉不会走系统通知。
+- `context-compressed` 诊断日志在 `$DSH_HOME/dsh-call-panel/context-compressed.log`，每行 JSON：time / sessionId / fromPct / toPct / eventId；浏览器 console 的原日志保留。
 - 方块是文字，不是头像图片。
 - 方块位置和排列记在浏览器 `localStorage`；待确认的呼叫在宿主内存里，DSH 重启就清空。
 - 这个版本没有自定义音频、没有自动读取提示音文件、没有工作区快捷入口；只有内置三音。

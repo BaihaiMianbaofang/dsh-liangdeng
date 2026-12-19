@@ -1,17 +1,40 @@
 // dsh-call-panel · 宿主半边
 // 一件事：给 agent 一个 call_user 工具；给界面一条 /available 配置与能力；
-// /pending、/ack、/audio、/open 都只读或只做白名单动作。不写任何文件，不改配置。
+// /pending、/ack、/audio、/open 都只读或只做白名单动作。除 context-compressed 的
+// 诊断日志（$DSH_HOME/dsh-call-panel/context-compressed.log）外不写任何文件。
 //
 // 配置来自 cordis.patch.yml 的 config；缺省是“公开安全”：
 // 没有本机入口、没有声音目录、没有工作区兜底。
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 const ROUTE_PREFIX = '/call-panel';
 const MAX_PENDING = 20;
+
+function appendContextLog(payload) {
+  try {
+    const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
+    const dir = path.join(home, 'dsh-call-panel');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(
+      path.join(dir, 'context-compressed.log'),
+      `${JSON.stringify({
+        time: new Date().toISOString(),
+        sessionId: payload.sessionId,
+        fromPct: payload.fromPct,
+        toPct: payload.toPct,
+        eventId: payload.eventId,
+      })}\n`,
+      'utf8',
+    );
+  } catch {
+    // 日志失败不阻断事件
+  }
+}
 
 const DEFAULTS = Object.freeze({
   partners: [],
@@ -352,6 +375,12 @@ export function apply(ctx, config) {
               return;
             }
             contextCompressedEvents.set(sessionId, { eventId, at: now });
+            appendContextLog({
+              sessionId,
+              eventId,
+              fromPct: Number(payload?.fromPct),
+              toPct: Number(payload?.toPct),
+            });
             try {
               const bus = ctx.root && typeof ctx.root.emit === 'function' ? ctx.root : ctx;
               bus.emit('liangdeng/context-compressed', {
